@@ -33,7 +33,34 @@ pub async fn execute_turn_tool_calls(
     state: &mut TurnState,
     db_messages: &mut Vec<Message>,
 ) -> Result<()> {
+    // If a mutating call fails mid-batch, remaining calls in the same batch are skipped
+    // rather than operating on an unexpected workspace state, while still emitting a valid
+    // `role: "tool"` row per `tool_call_id` so providers never reject with HTTP 400.
+    let mut batch_abort_reason: Option<String> = None;
+
     for tc in tool_calls {
+        if let Some(ref abort_reason) = batch_abort_reason {
+            let skip_msg = format!(
+                "Tool call `{}` skipped: {}",
+                tc.function.name.trim(),
+                abort_reason
+            );
+            let tool_msg = repository::create_message(
+                session_id,
+                "tool",
+                Some(&skip_msg),
+                None,
+                None,
+                Some(&tc.id),
+                "skipped",
+                None,
+                None,
+            )
+            .await?;
+            db_messages.push(tool_msg);
+            continue;
+        }
+
         let args_val = serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
             .unwrap_or_else(|_| json!({}));
 
@@ -282,9 +309,13 @@ pub async fn execute_turn_tool_calls(
         // Track consecutive/repeated tool failures so a broken tool surface cannot
         // silently burn the whole iteration budget. A different error message or a
         // successful call resets the streak.
-        if tool_output.starts_with("Tool execution error")
-            || tool_output.starts_with("MCP execution error")
-        {
+        let is_tool_error = tool_output.starts_with("Tool execution error")
+            || tool_output.starts_with("MCP execution error");
+        let is_failed_command = tool_name == "workspace_run_command"
+            && (tool_output.contains("\"status\":\"FAILED\"")
+                || tool_output.contains("\"status\":\"TIMEOUT\""));
+
+        if is_tool_error {
             state.consecutive_tool_errors += 1;
             let signature = tool_output
                 .lines()
@@ -310,6 +341,17 @@ pub async fn execute_turn_tool_calls(
             state.last_tool_error_signature = None;
             state.repeated_tool_error_count = 0;
             state.has_taken_any_action = true;
+        }
+
+        // Short-circuit remaining calls in this batch when a mutating tool fails,
+        // while allowing independent read-only calls in a batch to finish.
+        if (is_tool_error || is_failed_command)
+            && !crate::agent::tools::is_read_only_tool(&tool_name)
+        {
+            batch_abort_reason = Some(format!(
+                "earlier mutating tool `{}` in this batch failed",
+                tool_name
+            ));
         }
 
         if is_breaker_trip {

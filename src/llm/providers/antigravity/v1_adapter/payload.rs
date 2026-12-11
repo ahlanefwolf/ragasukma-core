@@ -423,7 +423,7 @@ pub fn build_gemini_payload(req: &V1ChatRequest, project_id: &str) -> serde_json
     for msg in &req.messages {
         let text = extract_text_content(&msg.content);
         match msg.role.as_str() {
-            "system" => {
+            "system" | "developer" => {
                 if !text.trim().is_empty() {
                     system_prompts.push(text.trim().to_string());
                 }

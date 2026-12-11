@@ -406,3 +406,26 @@ fn cancellable_sleep_stops_on_cancel() {
         &flag
     ));
 }
+
+#[test]
+fn resolve_turn_usage_prefers_actual_provider_metrics_over_estimates() {
+    let actual = super::V1Usage {
+        input_tokens: 20_000,
+        cache_read_tokens: 16_000,
+        cache_creation_tokens: 1_000,
+        output_tokens: 420,
+    };
+    let (in_tok, cached, created, out_tok, is_actual) =
+        super::resolve_turn_usage(Some(&actual), 5_000, 100);
+    assert_eq!(
+        (in_tok, cached, created, out_tok, is_actual),
+        (20_000, 16_000, 1_000, 420, true)
+    );
+
+    let (est_in, est_cached, est_created, est_out, est_actual) =
+        super::resolve_turn_usage(None, 5_000, 100);
+    assert_eq!(
+        (est_in, est_cached, est_created, est_out, est_actual),
+        (5_000, 0, 0, 100, false)
+    );
+}

@@ -176,6 +176,33 @@ impl CustomProvider {
                 serde_json::Value::String(stripped_model),
             );
             obj.insert("stream".to_string(), serde_json::Value::Bool(true));
+
+            // Strict OpenAI-compatible gateways often expect a single leading `system` message.
+            // Merge multiple leading system messages (static + dynamic) into one while keeping
+            // the cache-stable static block strictly first.
+            if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                let mut system_parts: Vec<String> = Vec::new();
+                let mut first_non_system = 0usize;
+                for m in msgs.iter() {
+                    if m.get("role").and_then(|r| r.as_str()) == Some("system") {
+                        if let Some(txt) = m.get("content").and_then(|c| c.as_str())
+                            && !txt.trim().is_empty()
+                        {
+                            system_parts.push(txt.to_string());
+                        }
+                        first_non_system += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if first_non_system > 1 {
+                    let merged = serde_json::json!({
+                        "role": "system",
+                        "content": system_parts.join("\n\n")
+                    });
+                    msgs.splice(0..first_non_system, std::iter::once(merged));
+                }
+            }
         }
 
         let client = reqwest::blocking::Client::builder()
@@ -207,6 +234,7 @@ impl CustomProvider {
         let mut final_content = String::new();
         let mut final_thought = String::new();
         let mut upstream_finish_reason: Option<String> = None;
+        let mut usage_acc = crate::llm::v1_engine::V1Usage::default();
         let mut tool_calls_map: std::collections::BTreeMap<usize, V1ToolCall> =
             std::collections::BTreeMap::new();
 
@@ -228,6 +256,40 @@ impl CustomProvider {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+
+                if let Some(usage_obj) = chunk.get("usage")
+                    && usage_obj.is_object()
+                {
+                    let prompt_tokens = usage_obj
+                        .get("prompt_tokens")
+                        .or_else(|| usage_obj.get("input_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let completion_tokens = usage_obj
+                        .get("completion_tokens")
+                        .or_else(|| usage_obj.get("output_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let cache_read = usage_obj
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .or_else(|| usage_obj.pointer("/input_tokens_details/cached_tokens"))
+                        .or_else(|| usage_obj.get("prompt_cache_hit_tokens"))
+                        .or_else(|| usage_obj.get("cache_read_input_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let cache_create = usage_obj
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    // If a proxy forwards raw Anthropic-style disjoint fields, keep total >= cached.
+                    let total_in = prompt_tokens.max(cache_read.saturating_add(cache_create));
+                    usage_acc.merge(&crate::llm::v1_engine::V1Usage {
+                        input_tokens: total_in,
+                        cache_read_tokens: cache_read.min(total_in),
+                        cache_creation_tokens: cache_create,
+                        output_tokens: completion_tokens,
+                    });
+                }
 
                 let choice = chunk.get("choices").and_then(|c| c.get(0));
                 let delta = choice.and_then(|c| c.get("delta"));
@@ -343,6 +405,11 @@ impl CustomProvider {
             content: final_content,
             tool_calls: tool_calls_opt,
             finish_reason,
+            usage: if usage_acc.has_any() {
+                Some(usage_acc)
+            } else {
+                None
+            },
         })
     }
 }

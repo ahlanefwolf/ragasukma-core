@@ -273,6 +273,76 @@ impl Drop for TurnStatusGuard<'_> {
     }
 }
 
+/// Maximum number of tool calls accepted from a single assistant response when
+/// `capabilities.parallel_tool_calls` is enabled.
+///
+/// Tool calls in a batch are still executed sequentially by `tool_runner` so SQLite
+/// ordering and `TurnState` invariants stay deterministic, while eliminating serial
+/// LLM round-trips on multi-file reads, greps, or directory listings.
+pub const MAX_TOOL_CALLS_PER_BATCH: usize = 6;
+
+/// Filters, deduplicates, and bounds tool calls returned by one model response.
+///
+/// - When `allow_batching` is `false`, keeps only the first valid tool call (preferring
+///   one with non-empty arguments).
+/// - When `allow_batching` is `true`, preserves distinct calls in order up to
+///   [`MAX_TOOL_CALLS_PER_BATCH`], dropping exact `(name, trimmed_arguments)` duplicates
+///   within the same message.
+///
+/// Blank-name calls are counted and returned separately so the caller can feed back a
+/// corrective directive without poisoning conversation history.
+pub(crate) fn select_turn_tool_calls(
+    tool_calls: Vec<crate::llm::v1_engine::V1ToolCall>,
+    allow_batching: bool,
+) -> (Vec<crate::llm::v1_engine::V1ToolCall>, usize) {
+    let mut blank_calls = 0usize;
+    let mut valid = Vec::with_capacity(tool_calls.len());
+    for tc in tool_calls {
+        if tc.function.name.trim().is_empty() {
+            blank_calls += 1;
+        } else {
+            valid.push(tc);
+        }
+    }
+
+    if valid.is_empty() {
+        return (Vec::new(), blank_calls);
+    }
+
+    if !allow_batching {
+        if valid.len() > 1 {
+            tracing::warn!(
+                "[Agent Turn] Provider does not support tool batching; keeping 1 of {} tool calls",
+                valid.len()
+            );
+        }
+        let chosen = valid
+            .iter()
+            .position(|tc| !tc.function.arguments.trim().is_empty())
+            .map(|idx| valid.swap_remove(idx))
+            .unwrap_or_else(|| valid.swap_remove(0));
+        return (vec![chosen], blank_calls);
+    }
+
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut selected = Vec::with_capacity(valid.len().min(MAX_TOOL_CALLS_PER_BATCH));
+    for tc in valid {
+        let key = (
+            tc.function.name.trim().to_string(),
+            tc.function.arguments.trim().to_string(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        selected.push(tc);
+        if selected.len() >= MAX_TOOL_CALLS_PER_BATCH {
+            break;
+        }
+    }
+
+    (selected, blank_calls)
+}
+
 /// Runs one agent turn and guarantees the session is left `idle` afterwards.
 ///
 /// Thin wrapper: all the real work lives in `execute_session_turn_inner`, which is free to
@@ -382,7 +452,7 @@ async fn execute_session_turn_inner(
     let _family = state::detect_provider_family(&model);
     let capabilities = state::resolve_model_capabilities_async(&model).await;
 
-    let system_prompt = prompt::build_system_prompt(prompt::AgentPromptContext {
+    let split_prompt = prompt::build_split_system_prompt(prompt::AgentPromptContext {
         project: &project,
         allowed_folders: &allowed_folders,
         prompt_skills: &active_prompt_skills,
@@ -443,11 +513,17 @@ async fn execute_session_turn_inner(
             },
         );
 
-        // Prepare context messages for model
+        // Prepare context messages for model with split static/dynamic system prompt
         let current_directive = state.ephemeral_directive.take();
-        let mut v1_messages = messages::prepare_turn_messages(
+        let dyn_ctx = if split_prompt.dynamic_block.trim().is_empty() {
+            None
+        } else {
+            Some(split_prompt.dynamic_block.as_str())
+        };
+        let mut v1_messages = messages::prepare_turn_messages_with_dynamic(
             session_id,
-            &system_prompt,
+            &split_prompt.static_block,
+            dyn_ctx,
             &db_messages,
             &allowed_folders,
             current_directive,
@@ -456,7 +532,14 @@ async fn execute_session_turn_inner(
 
         let pending_images = take_session_pending_images(session_id);
         if !pending_images.is_empty()
-            && let Some(last_user) = v1_messages.iter_mut().rev().find(|m| m.role == "user")
+            && let Some(last_user) = v1_messages.iter_mut().rev().find(|m| {
+                m.role == "user"
+                    && !m
+                        .content
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.starts_with("[System Directive]:"))
+            })
         {
             let mut parts = Vec::new();
             if let Some(serde_json::Value::String(text)) = &last_user.content
@@ -476,9 +559,11 @@ async fn execute_session_turn_inner(
         }
 
         // Request context accounting: calculate and log total token breakdown
-        let sys_tokens = estimate_tokens(&system_prompt);
+        let sys_tokens =
+            estimate_tokens(&split_prompt.static_block) + estimate_tokens(&split_prompt.dynamic_block);
         let msg_tokens = v1_messages
             .iter()
+            .filter(|m| m.role != "system")
             .map(|m| {
                 m.content
                     .as_ref()
@@ -568,55 +653,21 @@ async fn execute_session_turn_inner(
             Some(turn_res.thought.as_str())
         };
 
-        // If tool calls were returned, execute them
-        if let Some(mut tool_calls) = turn_res.tool_calls {
-            if !tool_calls.is_empty() {
-                // Enforce strictly 1 tool call per turn to guarantee stability and prevent empty argument errors
-                if tool_calls.len() > 1 {
-                    tracing::warn!(
-                        "[Agent Turn] Model returned {} parallel tool calls; enforcing single tool invocation",
-                        tool_calls.len()
-                    );
-                    // Prefer the first tool call with non-empty arguments, or fallback to the first call
-                    let chosen = tool_calls
-                        .into_iter()
-                        .find(|tc| !tc.function.arguments.trim().is_empty())
-                        .unwrap_or_else(|| crate::llm::v1_engine::V1ToolCall {
-                            id: format!("call_{}", crate::llm::v1_engine::generate_v1_uuid("tc")),
-                            call_type: "function".to_string(),
-                            function: crate::llm::v1_engine::V1ToolCallFunction {
-                                name: String::new(),
-                                arguments: String::new(),
-                            },
-                            thought_signature: None,
-                            extra_content: None,
-                            provider_specific_fields: None,
-                        });
-                    tool_calls = if chosen.function.name.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![chosen]
-                    };
-                }
+        // If tool calls were returned, execute them (batched sequentially when supported)
+        if let Some(raw_tool_calls) = turn_res.tool_calls {
+            let (tool_calls, blank_calls) =
+                select_turn_tool_calls(raw_tool_calls, capabilities.parallel_tool_calls);
 
-                // Drop any call whose name is blank. Persisting such a call only poisons
-                // the conversation history and makes the model repeat the same mistake.
-                let blank_calls = tool_calls
-                    .iter()
-                    .filter(|tc| tc.function.name.trim().is_empty())
-                    .count();
-                if blank_calls > 0 {
-                    tracing::warn!(
-                        "[Agent Turn] Dropped {} tool call(s) with an empty name on iteration {}",
-                        blank_calls,
-                        state.iteration
-                    );
-                    tool_calls.retain(|tc| !tc.function.name.trim().is_empty());
-                    state.consecutive_tool_errors += blank_calls;
-                    state.ephemeral_directive = Some(
-                        "Your last response contained a tool call with no tool name, so it was discarded. Call a tool by its exact name with valid JSON arguments, or answer the user directly.".to_string()
-                    );
-                }
+            if blank_calls > 0 {
+                tracing::warn!(
+                    "[Agent Turn] Dropped {} tool call(s) with an empty name on iteration {}",
+                    blank_calls,
+                    state.iteration
+                );
+                state.consecutive_tool_errors += blank_calls;
+                state.ephemeral_directive = Some(
+                    "Your last response contained a tool call with no tool name, so it was discarded. Call a tool by its exact name with valid JSON arguments, or answer the user directly.".to_string()
+                );
             }
 
             if !tool_calls.is_empty() {
@@ -660,7 +711,8 @@ async fn execute_session_turn_inner(
                 if tool_calls.iter().any(|tc| {
                     matches!(
                         tc.function.name.as_str(),
-                        "mcp_configure_session"
+                        "mcp_manage"
+                            | "mcp_configure_session"
                             | "activate_extension"
                             | "mcp_remove_server"
                             | "mcp_register_server"
@@ -1004,5 +1056,46 @@ mod turn_boundary_tests {
             &format!("n2-unknown-{}", std::process::id()),
             1
         ));
+    }
+
+    #[test]
+    fn select_turn_tool_calls_batches_deduplicates_and_caps_when_allowed() {
+        use crate::llm::v1_engine::{V1ToolCall, V1ToolCallFunction};
+
+        let mk = |id: &str, name: &str, args: &str| V1ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: V1ToolCallFunction {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+            thought_signature: None,
+            extra_content: None,
+            provider_specific_fields: None,
+        };
+
+        let calls = vec![
+            mk("c0", "", "{}"),
+            mk("c1", "workspace_read_file", r#"{"file_path":"a.rs"}"#),
+            mk("c2", "workspace_read_file", r#"{"file_path":"a.rs"}"#), // exact duplicate
+            mk("c3", "workspace_read_file", r#"{"file_path":"b.rs"}"#),
+            mk("c4", "workspace_grep", r#"{"query":"foo"}"#),
+            mk("c5", "workspace_grep", r#"{"query":"bar"}"#),
+            mk("c6", "workspace_list_dir", r#"{"path":"src"}"#),
+            mk("c7", "workspace_list_dir", r#"{"path":"tests"}"#),
+            mk("c8", "workspace_read_file", r#"{"file_path":"overflow.rs"}"#),
+        ];
+
+        let (selected, blanks) = super::select_turn_tool_calls(calls.clone(), true);
+        assert_eq!(blanks, 1);
+        assert_eq!(selected.len(), super::MAX_TOOL_CALLS_PER_BATCH);
+        assert_eq!(selected[0].id, "c1");
+        assert_eq!(selected[1].id, "c3"); // duplicate c2 skipped
+        assert_eq!(selected[5].id, "c7"); // capped before c8
+
+        let (single, single_blanks) = super::select_turn_tool_calls(calls, false);
+        assert_eq!(single_blanks, 1);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "c1");
     }
 }

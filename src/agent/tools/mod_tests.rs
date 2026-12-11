@@ -671,3 +671,172 @@ fn test_mcp_namespaced_tool_deduplication_across_servers() {
     let unique_names: std::collections::HashSet<&String> = fn_names.iter().collect();
     assert_eq!(fn_names.len(), unique_names.len());
 }
+
+#[tokio::test]
+async fn test_workspace_edit_file_atomic_multi_edit_succeeds_and_aborts_cleanly_on_mismatch() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ragasukma_multi_edit_test_{}",
+        std::process::id()
+    ));
+    let _ = std_fs::remove_dir_all(&temp_dir);
+    std_fs::create_dir_all(&temp_dir).unwrap();
+
+    let file_path = temp_dir.join("multi.rs");
+    std_fs::write(
+        &file_path,
+        "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\nfn gamma() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let roots = vec![temp_dir.to_string_lossy().to_string()];
+
+    // 1. Atomic 2-hunk edit where hunk 2 fails must leave disk completely untouched.
+    let err = execute_tool_call(
+        "workspace_edit_file",
+        &serde_json::json!({
+            "file_path": "multi.rs",
+            "edits": [
+                { "old_text": "fn alpha() -> i32 { 1 }", "new_text": "fn alpha() -> i32 { 10 }" },
+                { "old_text": "fn nonexistent() {}", "new_text": "fn nope() {}" }
+            ]
+        }),
+        &roots,
+        "multi_edit_abort_sess",
+    )
+    .await;
+    assert!(err.is_err(), "failing second hunk must abort the atomic edit");
+    assert_eq!(
+        std_fs::read_to_string(&file_path).unwrap(),
+        "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\nfn gamma() -> i32 { 3 }\n",
+        "hunk 1 must not be partially persisted when hunk 2 fails"
+    );
+
+    // 2. Atomic 3-hunk edit succeeds in one call and updates all hunks.
+    let ok_out = execute_tool_call(
+        "workspace_edit_file",
+        &serde_json::json!({
+            "file_path": "multi.rs",
+            "edits": [
+                { "old_text": "fn alpha() -> i32 { 1 }", "new_text": "fn alpha() -> i32 { 10 }" },
+                { "old_text": "fn beta() -> i32 { 2 }", "new_text": "fn beta() -> i32 { 20 }" },
+                { "old_text": "fn gamma() -> i32 { 3 }", "new_text": "fn gamma() -> i32 { 30 }" }
+            ]
+        }),
+        &roots,
+        "multi_edit_ok_sess",
+    )
+    .await
+    .unwrap();
+    assert!(ok_out.contains("\"edits_applied\":3"));
+    assert_eq!(
+        std_fs::read_to_string(&file_path).unwrap(),
+        "fn alpha() -> i32 { 10 }\nfn beta() -> i32 { 20 }\nfn gamma() -> i32 { 30 }\n"
+    );
+
+    let _ = crate::agent::snapshot::release_session("multi_edit_ok_sess");
+    let _ = crate::agent::snapshot::release_session("multi_edit_abort_sess");
+    let _ = std_fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_mcp_manage_consolidated_schema_and_dispatch() {
+    let schema = get_dynamic_agent_tools_schema(&[]);
+    let fn_names: Vec<&str> = schema
+        .iter()
+        .filter_map(|item| item.pointer("/function/name").and_then(|n| n.as_str()))
+        .collect();
+
+    assert!(fn_names.contains(&"mcp_manage"));
+    for legacy in [
+        "activate_extension",
+        "mcp_register_server",
+        "mcp_configure_session",
+        "mcp_remove_server",
+        "mcp_list_available",
+    ] {
+        assert!(
+            !fn_names.contains(&legacy),
+            "legacy MCP tool `{legacy}` should be consolidated into `mcp_manage` in schema"
+        );
+    }
+
+    let roots: Vec<String> = vec![];
+    let project = crate::repository::agent::create_project("mcp_mgr_proj", "desc", None, None)
+        .await
+        .unwrap();
+    let session =
+        crate::repository::agent::create_session(&project.id, "mcp_mgr_sess", None, None, None)
+            .await
+            .unwrap();
+
+    let reg = execute_tool_call(
+        "mcp_manage",
+        &serde_json::json!({
+            "action": "register",
+            "server_id": "test-consolidated-srv",
+            "type": "stdio",
+            "command_or_url": "dummy-bin",
+            "args": ["mcp"]
+        }),
+        &roots,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert!(reg.contains("test-consolidated-srv"));
+
+    let act = execute_tool_call(
+        "mcp_manage",
+        &serde_json::json!({
+            "action": "activate",
+            "server_id": "test-consolidated-srv"
+        }),
+        &roots,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert!(act.contains("activated"));
+
+    let listed = execute_tool_call(
+        "mcp_manage",
+        &serde_json::json!({
+            "action": "list",
+            "server_id": "test-consolidated-srv"
+        }),
+        &roots,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert!(listed.contains("Active in current session"));
+
+    let deact = execute_tool_call(
+        "mcp_manage",
+        &serde_json::json!({
+            "action": "deactivate",
+            "server_id": "test-consolidated-srv"
+        }),
+        &roots,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert!(deact.contains("deactivated"));
+
+    let rem = execute_tool_call(
+        "mcp_manage",
+        &serde_json::json!({
+            "action": "remove",
+            "server_id": "test-consolidated-srv",
+            "scope": "global"
+        }),
+        &roots,
+        &session.id,
+    )
+    .await
+    .unwrap();
+    assert!(rem.contains("deleted globally"));
+
+    let _ = crate::repository::agent::delete_session(&session.id).await;
+    let _ = crate::repository::agent::delete_project(&project.id).await;
+}

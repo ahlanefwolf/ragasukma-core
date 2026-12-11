@@ -121,3 +121,67 @@ fn claude_sse_parser_handles_text_thinking_tool_and_finish() {
         if finish_reason == "tool_calls"
     ));
 }
+
+#[test]
+fn claude_sse_parser_captures_usage_and_cache_read_tokens() {
+    let mut state = ClaudeSseParserState::new();
+    state.parse_line(
+        r#"data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":500,"cache_creation_input_tokens":1200,"cache_read_input_tokens":8300,"output_tokens":1}}}"#,
+    );
+    state.parse_line(
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":340}}"#,
+    );
+
+    let usage = state.usage().expect("usage should be captured");
+    assert_eq!(usage.input_tokens, 10_000);
+    assert_eq!(usage.cache_read_tokens, 8_300);
+    assert_eq!(usage.cache_creation_tokens, 1_200);
+    assert_eq!(usage.output_tokens, 340);
+    assert_eq!(usage.uncached_input_tokens(), 1_700);
+}
+
+#[test]
+fn build_claude_payload_preserves_independent_static_and_dynamic_system_cache_breakpoints() {
+    let req = V1ChatRequest {
+        model: "cc/claude-sonnet-4-5".to_string(),
+        messages: vec![
+            V1Message {
+                role: "system".to_string(),
+                content: Some(serde_json::Value::String("STATIC PROMPT".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+            V1Message {
+                role: "system".to_string(),
+                content: Some(serde_json::Value::String("DYNAMIC GOAL CONTEXT".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+            V1Message {
+                role: "user".to_string(),
+                content: Some(serde_json::Value::String("Fix bug".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+        ],
+        temperature: Some(0.1),
+        max_tokens: Some(1024),
+        stream: Some(true),
+        tools: None,
+        tool_choice: None,
+    };
+
+    let payload = build_claude_payload_from_v1(&req);
+    let sys_arr = payload["system"].as_array().unwrap();
+    assert_eq!(sys_arr.len(), 2);
+    assert_eq!(sys_arr[0]["text"], "STATIC PROMPT");
+    assert_eq!(sys_arr[0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(sys_arr[1]["text"], "DYNAMIC GOAL CONTEXT");
+    assert_eq!(sys_arr[1]["cache_control"]["type"], "ephemeral");
+}

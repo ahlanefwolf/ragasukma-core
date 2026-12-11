@@ -7,7 +7,7 @@ use super::signature::{
 use crate::llm::providers::antigravity::constants::*;
 use crate::llm::providers::antigravity::types::generate_pseudo_uuid;
 use crate::llm::v1_engine::{
-    V1ChatRequest, V1Response, V1StreamEvent, V1ToolCall, V1ToolCallFunction,
+    V1ChatRequest, V1Response, V1StreamEvent, V1ToolCall, V1ToolCallFunction, V1Usage,
 };
 use anyhow::{Context, Result};
 use std::io::BufRead;
@@ -28,6 +28,39 @@ fn map_gemini_finish_reason(f_reason: &str) -> Option<&'static str> {
         | "IMAGE_PROHIBITED_CONTENT" => Some("content_filter"),
         _ => None,
     }
+}
+
+/// Extracts canonical token usage (including implicit/explicit cache hits) from a
+/// Gemini / Antigravity SSE chunk's `usageMetadata` object.
+pub(crate) fn extract_gemini_usage(val: &serde_json::Value) -> Option<V1Usage> {
+    let meta = val
+        .pointer("/response/usageMetadata")
+        .or_else(|| val.pointer("/usageMetadata"))?;
+    let input_tokens = meta
+        .get("promptTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let cache_read_tokens = meta
+        .get("cachedContentTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let candidates_out = meta
+        .get("candidatesTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let thoughts_out = meta
+        .get("thoughtsTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let output_tokens = candidates_out.saturating_add(thoughts_out);
+
+    let usage = V1Usage {
+        input_tokens,
+        cache_read_tokens: cache_read_tokens.min(input_tokens),
+        cache_creation_tokens: 0,
+        output_tokens,
+    };
+    if usage.has_any() { Some(usage) } else { None }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +105,7 @@ where
     let mut function_index = 0;
     let mut finish_reason = "stop".to_string();
     let mut pending_thought_signature: Option<String> = None;
+    let mut usage_acc = V1Usage::default();
     let target_family = signature_family(&req.model);
 
     for line in reader.lines() {
@@ -82,6 +116,10 @@ where
                 break;
             }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(data_str) {
+                if let Some(chunk_usage) = extract_gemini_usage(&val) {
+                    usage_acc.merge(&chunk_usage);
+                }
+
                 let candidates = val
                     .pointer("/response/candidates")
                     .or_else(|| val.pointer("/candidates"))
@@ -206,7 +244,7 @@ where
                                             name: name.clone(),
                                             arguments: args_str.clone(),
                                         },
-                                        thought_signature: sig.clone(),
+                                        thought_signature: sig,
                                         extra_content: None,
                                         provider_specific_fields: None,
                                     };
@@ -245,6 +283,11 @@ where
             Some(tool_calls)
         },
         finish_reason,
+        usage: if usage_acc.has_any() {
+            Some(usage_acc)
+        } else {
+            None
+        },
     })
 }
 
@@ -277,5 +320,24 @@ mod finish_reason_tests {
         assert_eq!(map_gemini_finish_reason("STOP"), None);
         assert_eq!(map_gemini_finish_reason("OTHER"), None);
         assert_eq!(map_gemini_finish_reason(""), None);
+    }
+
+    #[test]
+    fn extract_gemini_usage_reads_prompt_cache_and_thoughts() {
+        let chunk = serde_json::json!({
+            "response": {
+                "usageMetadata": {
+                    "promptTokenCount": 15000,
+                    "cachedContentTokenCount": 12000,
+                    "candidatesTokenCount": 320,
+                    "thoughtsTokenCount": 180
+                }
+            }
+        });
+        let usage = super::extract_gemini_usage(&chunk).expect("usageMetadata should parse");
+        assert_eq!(usage.input_tokens, 15_000);
+        assert_eq!(usage.cache_read_tokens, 12_000);
+        assert_eq!(usage.uncached_input_tokens(), 3_000);
+        assert_eq!(usage.output_tokens, 500);
     }
 }

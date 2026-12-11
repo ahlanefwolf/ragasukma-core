@@ -39,6 +39,13 @@ fn remove_account_entries(accounts: &mut Vec<CodexAccount>, id_or_email: &str) -
     accounts.len() != initial_len
 }
 
+type CodexStreamOutput = (
+    String,
+    Option<Vec<crate::llm::v1_engine::V1ToolCall>>,
+    Option<String>,
+    Option<crate::llm::v1_engine::V1Usage>,
+);
+
 pub struct CodexProvider {
     pub accounts: Vec<CodexAccount>,
     pub current_index: usize,
@@ -709,7 +716,7 @@ impl CodexProvider {
                 &payload,
                 &mut on_event,
             ) {
-                Ok((full_reply, tool_calls, upstream_finish)) => {
+                Ok((full_reply, tool_calls, upstream_finish, usage)) => {
                     self.accounts[acc_idx].consecutive_errors = 0;
                     let _ = self.save_accounts();
                     let finish = if let Some(f) = upstream_finish {
@@ -723,6 +730,7 @@ impl CodexProvider {
                         content: full_reply,
                         tool_calls,
                         finish_reason: finish,
+                        usage,
                     });
                 }
                 Err(e) => {
@@ -765,11 +773,7 @@ impl CodexProvider {
         chatgpt_account_id: Option<&str>,
         payload: &serde_json::Value,
         on_event: &mut F,
-    ) -> Result<(
-        String,
-        Option<Vec<crate::llm::v1_engine::V1ToolCall>>,
-        Option<String>,
-    )>
+    ) -> Result<CodexStreamOutput>
     where
         F: FnMut(crate::llm::v1_engine::V1StreamEvent) -> Result<()>,
     {
@@ -865,7 +869,7 @@ impl CodexProvider {
             None
         };
 
-        Ok((full_content, tc, upstream_finish))
+        Ok((full_content, tc, upstream_finish, sse_parser.usage()))
     }
 
     fn execute_codex_stream_internal<F>(

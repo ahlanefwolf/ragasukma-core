@@ -8,7 +8,7 @@ use crate::llm::providers::antigravity::AntigravityProvider;
 use crate::llm::providers::claude::ClaudeProvider;
 use crate::llm::providers::codex::CodexProvider;
 use crate::llm::v1_engine::{
-    V1ChatRequest, V1Message, V1StreamEvent, V1ToolCall, V1ToolCallFunction,
+    V1ChatRequest, V1Message, V1StreamEvent, V1ToolCall, V1ToolCallFunction, V1Usage,
 };
 
 /// Upper bound on how long a single streaming attempt may run before it is abandoned.
@@ -352,6 +352,12 @@ pub struct ModelTurnResult {
     pub tool_calls: Option<Vec<V1ToolCall>>,
     pub estimated_input_tokens: usize,
     pub estimated_output_tokens: usize,
+    /// Input tokens served from provider prompt cache (0 when unknown or miss).
+    pub cached_input_tokens: usize,
+    /// Input tokens written into provider prompt cache (Anthropic cache creation).
+    pub cache_creation_tokens: usize,
+    /// True when token counts come from actual upstream usage metadata rather than char heuristics.
+    pub usage_is_actual: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,297 +420,92 @@ pub async fn execute_model_stream(
             let mut accumulated_content = String::new();
             let mut accumulated_thought = String::new();
             let mut collected_tool_calls: Vec<V1ToolCall> = Vec::new();
+            let mut announced_tool_indices: HashSet<usize> = HashSet::new();
+            let mut delta_progress: HashMap<usize, ToolCallDeltaProgress> = HashMap::new();
 
             let family = crate::agent::executor::state::detect_provider_family(&model_clone);
 
-            let attempt_result =
-                if family == crate::agent::executor::state::ModelProviderFamily::Claude {
-                    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
-                    let mut delta_progress: HashMap<usize, ToolCallDeltaProgress> = HashMap::new();
-                    let mut provider = ClaudeProvider::new();
-                    let res = provider.chat_stream_v1(&req_clone, |event| {
-                        if cancellation_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            anyhow::bail!("Session cancelled by user");
+            let mut handle_stream_event = |event: V1StreamEvent| -> Result<()> {
+                if cancellation_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("Session cancelled by user");
+                }
+                match event {
+                    V1StreamEvent::ContentDelta(delta) => {
+                        accumulated_content.push_str(&delta);
+                        deltas_broadcasted = true;
+                        broadcast_session_event(&sess_id_clone, AgentSessionEvent::Delta { delta });
+                    }
+                    V1StreamEvent::ThoughtDelta(thought) => {
+                        accumulated_thought.push_str(&thought);
+                        deltas_broadcasted = true;
+                        broadcast_session_event(
+                            &sess_id_clone,
+                            AgentSessionEvent::ThoughtDelta { delta: thought },
+                        );
+                    }
+                    V1StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        let announced_name = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string);
+                        accumulate_tool_call_delta(
+                            &mut collected_tool_calls,
+                            &mut delta_progress,
+                            index,
+                            id,
+                            name,
+                            &arguments,
+                        );
+                        if let Some(tc_name) = announced_name
+                            && announced_tool_indices.insert(index)
+                        {
+                            broadcast_session_event(
+                                &sess_id_clone,
+                                AgentSessionEvent::StepInfo {
+                                    iteration: current_iteration,
+                                    action: format!("tool:{}", tc_name),
+                                    details: Some(format!("Preparing `{}`...", tc_name)),
+                                },
+                            );
                         }
-                        match event {
-                            V1StreamEvent::ContentDelta(delta) => {
-                                accumulated_content.push_str(&delta);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::Delta { delta },
-                                );
-                            }
-                            V1StreamEvent::ThoughtDelta(thought) => {
-                                accumulated_thought.push_str(&thought);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::ThoughtDelta { delta: thought },
-                                );
-                            }
-                            V1StreamEvent::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                let announced_name = name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|n| !n.is_empty())
-                                    .map(str::to_string);
-                                accumulate_tool_call_delta(
-                                    &mut collected_tool_calls,
-                                    &mut delta_progress,
-                                    index,
-                                    id,
-                                    name,
-                                    &arguments,
-                                );
-                                if let Some(tc_name) = announced_name
-                                    && announced_tool_indices.insert(index)
-                                {
-                                    broadcast_session_event(
-                                        &sess_id_clone,
-                                        AgentSessionEvent::StepInfo {
-                                            iteration: current_iteration,
-                                            action: format!("tool:{}", tc_name),
-                                            details: Some(format!("Preparing `{}`...", tc_name)),
-                                        },
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    });
-                    res.map(|v1_res| {
-                        let tc = if v1_res.tool_calls.is_some() {
-                            v1_res.tool_calls
-                        } else if !collected_tool_calls.is_empty() {
-                            Some(collected_tool_calls)
-                        } else {
-                            None
-                        };
-                        (accumulated_content, accumulated_thought, tc)
-                    })
-                } else if family == crate::agent::executor::state::ModelProviderFamily::Codex
-                    || is_codex
-                {
-                    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
-                    let mut delta_progress: HashMap<usize, ToolCallDeltaProgress> = HashMap::new();
-                    let mut provider = CodexProvider::new();
-                    let res = provider.chat_stream_v1(&req_clone, |event| {
-                        if cancellation_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            anyhow::bail!("Session cancelled by user");
-                        }
-                        match event {
-                            V1StreamEvent::ContentDelta(delta) => {
-                                accumulated_content.push_str(&delta);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::Delta { delta },
-                                );
-                            }
-                            V1StreamEvent::ThoughtDelta(thought) => {
-                                accumulated_thought.push_str(&thought);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::ThoughtDelta { delta: thought },
-                                );
-                            }
-                            V1StreamEvent::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                let announced_name = name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|n| !n.is_empty())
-                                    .map(str::to_string);
-                                accumulate_tool_call_delta(
-                                    &mut collected_tool_calls,
-                                    &mut delta_progress,
-                                    index,
-                                    id,
-                                    name,
-                                    &arguments,
-                                );
-                                if let Some(tc_name) = announced_name
-                                    && announced_tool_indices.insert(index)
-                                {
-                                    broadcast_session_event(
-                                        &sess_id_clone,
-                                        AgentSessionEvent::StepInfo {
-                                            iteration: current_iteration,
-                                            action: format!("tool:{}", tc_name),
-                                            details: Some(format!("Preparing `{}`...", tc_name)),
-                                        },
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    });
-                    res.map(|v1_res| {
-                        let tc = if v1_res.tool_calls.is_some() {
-                            v1_res.tool_calls
-                        } else if !collected_tool_calls.is_empty() {
-                            Some(collected_tool_calls)
-                        } else {
-                            None
-                        };
-                        (accumulated_content, accumulated_thought, tc)
-                    })
-                } else if family == crate::agent::executor::state::ModelProviderFamily::Custom {
-                    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
-                    let mut delta_progress: HashMap<usize, ToolCallDeltaProgress> = HashMap::new();
-                    let mut provider = crate::llm::providers::custom::CustomProvider::new();
-                    let res = provider.chat_stream_v1(&req_clone, |event| {
-                        if cancellation_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            anyhow::bail!("Session cancelled by user");
-                        }
-                        match event {
-                            V1StreamEvent::ContentDelta(delta) => {
-                                accumulated_content.push_str(&delta);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::Delta { delta },
-                                );
-                            }
-                            V1StreamEvent::ThoughtDelta(thought) => {
-                                accumulated_thought.push_str(&thought);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::ThoughtDelta { delta: thought },
-                                );
-                            }
-                            V1StreamEvent::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                let announced_name = name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|n| !n.is_empty())
-                                    .map(str::to_string);
-                                accumulate_tool_call_delta(
-                                    &mut collected_tool_calls,
-                                    &mut delta_progress,
-                                    index,
-                                    id,
-                                    name,
-                                    &arguments,
-                                );
-                                if let Some(tc_name) = announced_name
-                                    && announced_tool_indices.insert(index)
-                                {
-                                    broadcast_session_event(
-                                        &sess_id_clone,
-                                        AgentSessionEvent::StepInfo {
-                                            iteration: current_iteration,
-                                            action: format!("tool:{}", tc_name),
-                                            details: Some(format!("Preparing `{}`...", tc_name)),
-                                        },
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    });
-                    res.map(|v1_res| {
-                        let tc = if v1_res.tool_calls.is_some() {
-                            v1_res.tool_calls
-                        } else if !collected_tool_calls.is_empty() {
-                            Some(collected_tool_calls)
-                        } else {
-                            None
-                        };
-                        (accumulated_content, accumulated_thought, tc)
-                    })
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+
+            let v1_res = if family == crate::agent::executor::state::ModelProviderFamily::Claude {
+                let mut provider = ClaudeProvider::new();
+                provider.chat_stream_v1(&req_clone, &mut handle_stream_event)
+            } else if family == crate::agent::executor::state::ModelProviderFamily::Codex
+                || is_codex
+            {
+                let mut provider = CodexProvider::new();
+                provider.chat_stream_v1(&req_clone, &mut handle_stream_event)
+            } else if family == crate::agent::executor::state::ModelProviderFamily::Custom {
+                let mut provider = crate::llm::providers::custom::CustomProvider::new();
+                provider.chat_stream_v1(&req_clone, &mut handle_stream_event)
+            } else {
+                let mut provider = AntigravityProvider::new();
+                provider.chat_stream_v1(&req_clone, &mut handle_stream_event)
+            };
+
+            let attempt_result = v1_res.map(|res| {
+                let tc = if res.tool_calls.is_some() {
+                    res.tool_calls
+                } else if !collected_tool_calls.is_empty() {
+                    Some(collected_tool_calls)
                 } else {
-                    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
-                    let mut delta_progress: HashMap<usize, ToolCallDeltaProgress> = HashMap::new();
-                    let mut provider = AntigravityProvider::new();
-                    let res = provider.chat_stream_v1(&req_clone, |event| {
-                        if cancellation_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            anyhow::bail!("Session cancelled by user");
-                        }
-                        match event {
-                            V1StreamEvent::ContentDelta(delta) => {
-                                accumulated_content.push_str(&delta);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::Delta { delta },
-                                );
-                            }
-                            V1StreamEvent::ThoughtDelta(thought) => {
-                                accumulated_thought.push_str(&thought);
-                                deltas_broadcasted = true;
-                                broadcast_session_event(
-                                    &sess_id_clone,
-                                    AgentSessionEvent::ThoughtDelta { delta: thought },
-                                );
-                            }
-                            V1StreamEvent::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                let announced_name = name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|n| !n.is_empty())
-                                    .map(str::to_string);
-                                accumulate_tool_call_delta(
-                                    &mut collected_tool_calls,
-                                    &mut delta_progress,
-                                    index,
-                                    id,
-                                    name,
-                                    &arguments,
-                                );
-                                if let Some(tc_name) = announced_name
-                                    && announced_tool_indices.insert(index)
-                                {
-                                    broadcast_session_event(
-                                        &sess_id_clone,
-                                        AgentSessionEvent::StepInfo {
-                                            iteration: current_iteration,
-                                            action: format!("tool:{}", tc_name),
-                                            details: Some(format!("Preparing `{}`...", tc_name)),
-                                        },
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    });
-                    res.map(|v1_res| {
-                        let tc = if v1_res.tool_calls.is_some() {
-                            v1_res.tool_calls
-                        } else if !collected_tool_calls.is_empty() {
-                            Some(collected_tool_calls)
-                        } else {
-                            None
-                        };
-                        (accumulated_content, accumulated_thought, tc)
-                    })
+                    None
                 };
+                (accumulated_content, accumulated_thought, tc, res.usage)
+            });
 
             match attempt_result {
                 Ok(val) => return Ok(val),
@@ -800,7 +601,7 @@ pub async fn execute_model_stream(
 
     let call_res = join_res.map_err(|e| anyhow::anyhow!("Stream worker task failed: {e}"))??;
 
-    let (mut final_content, mut final_thought, tool_calls_opt) = call_res;
+    let (mut final_content, mut final_thought, tool_calls_opt, upstream_usage) = call_res;
 
     // Universal Synthesized Thought Extraction:
     // If the model produced thought within `<thought>...</thought>` tags in its text content,
@@ -855,19 +656,54 @@ pub async fn execute_model_stream(
     let output_chars = final_content.len() + final_thought.len() + tool_chars;
     let estimated_output_tokens = (output_chars / 4).max(1);
 
-    // Record turn usage to llm_usage table
+    let (
+        final_input_tokens,
+        cached_input_tokens,
+        cache_creation_tokens,
+        final_output_tokens,
+        usage_is_actual,
+    ) = resolve_turn_usage(
+        upstream_usage.as_ref(),
+        estimated_input_tokens,
+        estimated_output_tokens,
+    );
+
+    // Record turn usage to usage_records table.
+    // `usage_records.input_tokens` stores the uncached input portion so
+    // `cached / (input + cached)` yields the exact prompt-cache hit rate.
+    let uncached_input_tokens = final_input_tokens.saturating_sub(cached_input_tokens);
+    let cache_hit_pct = if final_input_tokens > 0 {
+        (cached_input_tokens as f64 / final_input_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
     let provider_name = match crate::agent::executor::state::detect_provider_family(model) {
         crate::agent::executor::state::ModelProviderFamily::Claude => "claude",
         crate::agent::executor::state::ModelProviderFamily::Codex => "codex",
         crate::agent::executor::state::ModelProviderFamily::Antigravity => "antigravity",
         crate::agent::executor::state::ModelProviderFamily::Custom => "custom",
     };
+
+    tracing::info!(
+        provider = provider_name,
+        model = %model,
+        iteration,
+        input_tokens = final_input_tokens,
+        cached_input_tokens,
+        cache_creation_tokens,
+        output_tokens = final_output_tokens,
+        cache_hit_pct = format!("{cache_hit_pct:.1}%"),
+        usage_is_actual,
+        duration_ms,
+        "Model turn token usage"
+    );
+
     let _ = crate::llm::usage::record_usage_async(
         provider_name,
         model,
-        estimated_input_tokens,
-        0,
-        estimated_output_tokens,
+        uncached_input_tokens,
+        cached_input_tokens,
+        final_output_tokens,
         duration_ms,
         "success",
     )
@@ -877,9 +713,38 @@ pub async fn execute_model_stream(
         content: final_content,
         thought: final_thought,
         tool_calls: tool_calls_opt,
-        estimated_input_tokens,
-        estimated_output_tokens,
+        estimated_input_tokens: final_input_tokens,
+        estimated_output_tokens: final_output_tokens,
+        cached_input_tokens,
+        cache_creation_tokens,
+        usage_is_actual,
     })
+}
+
+/// Resolves canonical turn token usage, preferring real upstream metrics when present
+/// and falling back cleanly to character-based estimates otherwise.
+pub(crate) fn resolve_turn_usage(
+    upstream: Option<&V1Usage>,
+    estimated_input: usize,
+    estimated_output: usize,
+) -> (usize, usize, usize, usize, bool) {
+    match upstream {
+        Some(u) if u.has_any() => {
+            let input = if u.input_tokens > 0 {
+                u.input_tokens
+            } else {
+                estimated_input
+            };
+            let output = if u.output_tokens > 0 {
+                u.output_tokens
+            } else {
+                estimated_output
+            };
+            let cached = u.cache_read_tokens.min(input);
+            (input, cached, u.cache_creation_tokens, output, true)
+        }
+        _ => (estimated_input, 0, 0, estimated_output, false),
+    }
 }
 
 #[cfg(test)]

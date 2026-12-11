@@ -18,6 +18,10 @@ fn test_infer_from_arguments_shape() {
         Some("workspace_edit_file")
     );
     assert_eq!(
+        infer_tool_name_from_call("call_x", &json!({"file_path": "a.rs", "edits": []})).as_deref(),
+        Some("workspace_edit_file")
+    );
+    assert_eq!(
         infer_tool_name_from_call("call_x", &json!({"file_path": "a.rs", "content": "x"}))
             .as_deref(),
         Some("workspace_write_file")
@@ -181,4 +185,104 @@ async fn post_inspection_without_goal_row_caches_nothing() {
         cached, 0,
         "evidence must not be cached when the goal link cannot be written"
     );
+}
+
+#[tokio::test]
+async fn batch_short_circuits_after_mutating_failure_but_emits_tool_rows_for_every_id() {
+    use super::execute_turn_tool_calls;
+    use crate::agent::executor::state::TurnState;
+    use crate::llm::v1_engine::{V1ToolCall, V1ToolCallFunction};
+
+    let dir = std::env::temp_dir().join(format!("batch_abort_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let untouched = dir.join("second.txt");
+    std::fs::write(&untouched, "original").unwrap();
+
+    let project = crate::repository::agent::create_project(
+        "batch_proj",
+        "batch abort test",
+        Some(&dir.to_string_lossy()),
+        None,
+    )
+    .await
+    .unwrap();
+    let session = crate::repository::agent::create_session(
+        &project.id,
+        "batch_sess",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let allowed = vec![dir.to_string_lossy().to_string()];
+    let mut state = TurnState::new("goal_batch".to_string(), "action".to_string(), vec![], 0);
+    let mut db_messages = Vec::new();
+
+    // Call 1: mutating edit on a missing file (fails)
+    // Call 2: mutating write on second.txt (must be skipped, leaving file untouched)
+    let calls = vec![
+        V1ToolCall {
+            id: "tc_fail_1".to_string(),
+            call_type: "function".to_string(),
+            function: V1ToolCallFunction {
+                name: "workspace_edit_file".to_string(),
+                arguments: r#"{"file_path":"does_not_exist.txt","old_text":"a","new_text":"b"}"#
+                    .to_string(),
+            },
+            thought_signature: None,
+            extra_content: None,
+            provider_specific_fields: None,
+        },
+        V1ToolCall {
+            id: "tc_skip_2".to_string(),
+            call_type: "function".to_string(),
+            function: V1ToolCallFunction {
+                name: "workspace_write_file".to_string(),
+                arguments: r#"{"file_path":"second.txt","content":"overwritten"}"#.to_string(),
+            },
+            thought_signature: None,
+            extra_content: None,
+            provider_specific_fields: None,
+        },
+    ];
+
+    execute_turn_tool_calls(
+        &session.id,
+        &project.id,
+        &allowed,
+        &[],
+        &calls,
+        &mut state,
+        &mut db_messages,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        db_messages.len(),
+        2,
+        "every tool_call_id in the batch must get a matching tool response row"
+    );
+    assert_eq!(db_messages[0].tool_call_id.as_deref(), Some("tc_fail_1"));
+    assert_eq!(db_messages[1].tool_call_id.as_deref(), Some("tc_skip_2"));
+    assert!(
+        db_messages[1]
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("skipped"),
+        "second call must be skipped after earlier mutating failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&untouched).unwrap(),
+        "original",
+        "skipped mutating call must not touch disk"
+    );
+
+    let _ = crate::repository::agent::delete_session(&session.id).await;
+    let _ = crate::repository::agent::delete_project(&project.id).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

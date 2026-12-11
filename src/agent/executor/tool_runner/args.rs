@@ -23,7 +23,7 @@ pub(super) fn infer_tool_name_from_call(call_id: &str, args: &serde_json::Value)
     if has("command") {
         return Some("workspace_run_command".to_string());
     }
-    if has("old_text") {
+    if has("old_text") || has("edits") {
         return Some("workspace_edit_file".to_string());
     }
     if has("content") && has("file_path") {

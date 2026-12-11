@@ -57,6 +57,13 @@ fn extract_claude_session_id_from_user_id(user_id: &str) -> Option<String> {
     clean(user_id)
 }
 
+type ClaudeStreamOutput = (
+    String,
+    Option<Vec<crate::llm::v1_engine::V1ToolCall>>,
+    Option<String>,
+    Option<crate::llm::v1_engine::V1Usage>,
+);
+
 pub struct ClaudeProvider {
     pub accounts: Vec<ClaudeAccount>,
     pub current_index: usize,
@@ -592,7 +599,7 @@ impl ClaudeProvider {
             let payload = build_claude_payload_from_v1(req);
 
             match self.execute_claude_stream_internal_v1(&access_token, &payload, &mut on_event) {
-                Ok((content, tool_calls, upstream_finish)) => {
+                Ok((content, tool_calls, upstream_finish, usage)) => {
                     self.accounts[acc_idx].consecutive_errors = 0;
                     let _ = self.save_accounts();
                     let finish = if let Some(f) = upstream_finish {
@@ -606,6 +613,7 @@ impl ClaudeProvider {
                         content,
                         tool_calls,
                         finish_reason: finish,
+                        usage,
                     });
                 }
                 Err(e) => {
@@ -637,11 +645,7 @@ impl ClaudeProvider {
         access_token: &str,
         payload: &serde_json::Value,
         on_event: &mut F,
-    ) -> Result<(
-        String,
-        Option<Vec<crate::llm::v1_engine::V1ToolCall>>,
-        Option<String>,
-    )>
+    ) -> Result<ClaudeStreamOutput>
     where
         F: FnMut(crate::llm::v1_engine::V1StreamEvent) -> Result<()>,
     {
@@ -758,7 +762,7 @@ impl ClaudeProvider {
             None
         };
 
-        Ok((full_content, tc, upstream_finish))
+        Ok((full_content, tc, upstream_finish, sse_parser.usage()))
     }
 
     fn execute_claude_stream<F>(

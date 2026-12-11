@@ -132,7 +132,7 @@ pub fn get_dynamic_agent_tools_schema(
         "type": "function",
         "function": {
             "name": "workspace_edit_file",
-            "description": "Precisely replace specific lines or code blocks within an existing file. Provide exact 'old_text' to match and 'new_text' to replace it with. Uses resilient whitespace-tolerant matching with automatic rollback on error.",
+            "description": "Precisely replace one or multiple code blocks within an existing file in a single atomic pass. Provide either `old_text` + `new_text` for one replacement, OR `edits: [{old_text, new_text}, ...]` to apply multiple hunks to the same file atomically with resilient whitespace-tolerant matching and automatic rollback.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -142,14 +142,32 @@ pub fn get_dynamic_agent_tools_schema(
                     },
                     "old_text": {
                         "type": "string",
-                        "description": "Exact text or code snippet to be replaced (include 1-2 surrounding lines if needed for uniqueness)"
+                        "description": "Exact text or code snippet to be replaced (single-edit mode; include 1-2 surrounding lines if needed for uniqueness)"
                     },
                     "new_text": {
                         "type": "string",
-                        "description": "New replacement code snippet"
+                        "description": "Replacement code snippet (single-edit mode)"
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "Multiple ordered {old_text, new_text} replacements applied atomically to this file in one pass (preferred when fixing multiple spots in the same file).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {
+                                    "type": "string",
+                                    "description": "Exact snippet to replace"
+                                },
+                                "new_text": {
+                                    "type": "string",
+                                    "description": "Replacement snippet"
+                                }
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
                     }
                 },
-                "required": ["file_path", "old_text", "new_text"]
+                "required": ["file_path"]
             }
         }
     }));
@@ -194,25 +212,6 @@ pub fn get_dynamic_agent_tools_schema(
         }
     }));
 
-    // Meta-tool for 2-Tier On-Demand Extension Activation
-    schema.push(json!({
-        "type": "function",
-        "function": {
-            "name": "activate_extension",
-            "description": "Activate an installed MCP extension package on-demand (e.g. 'figcraft'). Once activated, all dedicated tools provided by this extension become immediately available in your tool declaration schema.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "extension_name": {
-                        "type": "string",
-                        "description": "The exact name of the extension / MCP server to activate (e.g. 'figcraft')"
-                    }
-                },
-                "required": ["extension_name"]
-            }
-        }
-    }));
-
     // Meta-tool for On-Demand Skill Activation from .skill / .skills catalog
     schema.push(json!({
         "type": "function",
@@ -232,109 +231,54 @@ pub fn get_dynamic_agent_tools_schema(
         }
     }));
 
-    // Dynamic MCP Management Tools (On-Demand Full Database & Runtime Process Sync)
+    // Consolidated On-Demand MCP Management Tool (replaces 5 verbose schemas to save prompt
+    // tokens and reduce attention dilution; legacy tool names remain accepted in dispatch).
     schema.push(json!({
         "type": "function",
         "function": {
-            "name": "mcp_register_server",
-            "description": "Register or update an MCP server in the global database catalog (mcp_servers). If the server is already running, its old runtime process is restarted/cleared so the new config takes effect.",
+            "name": "mcp_manage",
+            "description": "Manage on-demand MCP servers/extensions with full DB and OS process sync. Call ONLY when the task involves MCP servers or external extensions. Actions: 'list' (inspect catalog/status/PID), 'activate' or 'deactivate' (spawn or kill server in this session), 'register' (add/update global server), 'remove' (delete from session or global catalog).",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "activate", "deactivate", "register", "remove"],
+                        "description": "MCP management action to perform"
+                    },
                     "server_id": {
                         "type": "string",
-                        "description": "Unique identifier for the MCP server (e.g. 'gridcraft', 'figcraft', 'playwright')"
+                        "description": "MCP server ID or name (required for activate/deactivate/register/remove; optional filter for list)"
                     },
                     "name": {
                         "type": "string",
-                        "description": "Optional display name for the MCP server (defaults to server_id)"
+                        "description": "Optional display name (for 'register')"
                     },
                     "type": {
                         "type": "string",
                         "enum": ["stdio", "http"],
-                        "description": "Transport protocol: 'stdio' for local CLI commands or 'http' for remote SSE/HTTP endpoints"
+                        "description": "Transport protocol for 'register' (default: 'stdio')"
                     },
                     "command_or_url": {
                         "type": "string",
-                        "description": "The executable CLI command (e.g. '/usr/bin/gridcraft') or HTTP endpoint URL (e.g. 'https://mcp.cartesia.ai/mcp')"
+                        "description": "Executable CLI command or HTTP endpoint URL (required for 'register')"
                     },
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "CLI arguments for stdio transport (e.g. ['mcp'])"
+                        "description": "CLI arguments for stdio transport (for 'register')"
                     },
                     "env": {
                         "type": "object",
-                        "description": "Optional default environment variables stored in mcp_servers.config"
-                    }
-                },
-                "required": ["server_id", "type", "command_or_url"]
-            }
-        }
-    }));
-
-    schema.push(json!({
-        "type": "function",
-        "function": {
-            "name": "mcp_configure_session",
-            "description": "Activate or deactivate an MCP server for the current chat session with full database (session_mcp_servers) and OS process runtime sync. Setting is_active=true writes to DB, immediately spawns the MCP server process, performs handshake/tool discovery, and records the OS PID in DB. Setting is_active=false immediately kills the running OS process (and its child tree), clears runtime state, and updates DB (is_active=0, pid=NULL).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "server_id": {
-                        "type": "string",
-                        "description": "The identifier of the registered MCP server to configure"
-                    },
-                    "env": {
-                        "type": "object",
-                        "description": "Optional key-value map of session environment variables or secret API tokens (e.g. {'API_KEY': 'sk_...'})"
-                    },
-                    "is_active": {
-                        "type": "boolean",
-                        "description": "true to activate & spawn the MCP server process in this session; false to kill its OS process and deactivate it in DB"
-                    }
-                },
-                "required": ["server_id"]
-            }
-        }
-    }));
-
-    schema.push(json!({
-        "type": "function",
-        "function": {
-            "name": "mcp_remove_server",
-            "description": "Delete/remove an MCP server and immediately kill any running OS processes for it. Use scope='session' to remove it only from the current session (session_mcp_servers), or scope='global' (default) to delete it completely from the global catalog (mcp_servers) and all sessions.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "server_id": {
-                        "type": "string",
-                        "description": "The identifier of the MCP server to remove/delete"
+                        "description": "Optional environment variables or API tokens (for 'register' or 'activate')"
                     },
                     "scope": {
                         "type": "string",
                         "enum": ["global", "session"],
-                        "description": "'global' (default) deletes from mcp_servers & all sessions; 'session' removes only from current session_mcp_servers"
+                        "description": "Deletion scope for 'remove' (default: 'global')"
                     }
                 },
-                "required": ["server_id"]
-            }
-        }
-    }));
-
-    schema.push(json!({
-        "type": "function",
-        "function": {
-            "name": "mcp_list_available",
-            "description": "On-demand inspection of registered MCP servers in the database (mcp_servers & session_mcp_servers), synced with live OS process status/PID, full config (command, args, url, env), and session env. Call this ONLY when the user request or task involves MCP servers or external extensions.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "server_id": {
-                        "type": "string",
-                        "description": "Optional MCP server ID to inspect a specific server's config and live session status/PID."
-                    }
-                }
+                "required": ["action"]
             }
         }
     }));
@@ -621,9 +565,9 @@ pub async fn execute_tool_call(
                     entry_path
                         .strip_prefix(&resolved)
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|_| name.clone())
+                        .unwrap_or(name)
                 } else {
-                    name.clone()
+                    name
                 };
 
                 if is_dir {
@@ -830,14 +774,42 @@ pub async fn execute_tool_call(
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
                 .context("Parameter 'file_path' is required")?;
-            let old_text = args
-                .get("old_text")
-                .and_then(|v| v.as_str())
-                .context("Parameter 'old_text' is required")?;
-            let new_text = args
-                .get("new_text")
-                .and_then(|v| v.as_str())
-                .context("Parameter 'new_text' is required")?;
+
+            // Support either multi-hunk `edits: [{old_text, new_text}, ...]` or single `old_text` + `new_text`.
+            let edit_pairs: Vec<(&str, &str)> = if let Some(edits_arr) =
+                args.get("edits").and_then(|v| v.as_array())
+            {
+                if edits_arr.is_empty() {
+                    bail!("Parameter 'edits' must contain at least one {{old_text, new_text}} item");
+                }
+                let mut pairs = Vec::with_capacity(edits_arr.len());
+                for (idx, item) in edits_arr.iter().enumerate() {
+                    let old_t = item
+                        .get("old_text")
+                        .and_then(|v| v.as_str())
+                        .with_context(|| {
+                            format!("edits[{}] is missing required string field 'old_text'", idx)
+                        })?;
+                    let new_t = item
+                        .get("new_text")
+                        .and_then(|v| v.as_str())
+                        .with_context(|| {
+                            format!("edits[{}] is missing required string field 'new_text'", idx)
+                        })?;
+                    pairs.push((old_t, new_t));
+                }
+                pairs
+            } else {
+                let old_text = args
+                    .get("old_text")
+                    .and_then(|v| v.as_str())
+                    .context("Parameter 'old_text' (or non-empty 'edits' array) is required")?;
+                let new_text = args
+                    .get("new_text")
+                    .and_then(|v| v.as_str())
+                    .context("Parameter 'new_text' (or non-empty 'edits' array) is required")?;
+                vec![(old_text, new_text)]
+            };
 
             let resolved = resolve_allowed_path(file_path, allowed_roots)?;
 
@@ -848,10 +820,34 @@ pub async fn execute_tool_call(
                 bail!("'{}' is a directory, not a file", file_path);
             }
 
-            // BUG-06: the backup used to run *before* the two checks above and its error was
-            // discarded. Backing up first recorded a rollback point for a call that then
-            // failed — an entry the session would later "restore", rewriting a file the turn
-            // never touched. Checking first means a backup only exists for edits that happen.
+            let content = std_fs::read_to_string(&resolved)
+                .context(format!("Failed to read file '{}' for editing", file_path))?;
+
+            // Apply every edit hunk in memory first so a failing hunk leaves both the file
+            // on disk and the session rollback store completely untouched.
+            let mut updated_content = content;
+            let mut total_old_len = 0usize;
+            let mut total_new_len = 0usize;
+            for (idx, (old_t, new_t)) in edit_pairs.iter().enumerate() {
+                updated_content = apply_resilient_edit(&updated_content, old_t, new_t, file_path)
+                    .with_context(|| {
+                        if edit_pairs.len() > 1 {
+                            format!(
+                                "Atomic multi-edit aborted at hunk {}/{} for '{}'; no changes were written to disk",
+                                idx + 1,
+                                edit_pairs.len(),
+                                file_path
+                            )
+                        } else {
+                            format!("Failed to apply edit to '{}'", file_path)
+                        }
+                    })?;
+                total_old_len += old_t.len();
+                total_new_len += new_t.len();
+            }
+
+            // Record rollback point only after the full edit succeeds in memory, and refuse
+            // to touch disk if the backup cannot be recorded (BUG-06).
             crate::agent::snapshot::for_session(session_id)
                 .backup_file(&resolved)
                 .with_context(|| {
@@ -861,11 +857,6 @@ pub async fn execute_tool_call(
                     )
                 })?;
 
-            let content = std_fs::read_to_string(&resolved)
-                .context(format!("Failed to read file '{}' for editing", file_path))?;
-
-            let updated_content = apply_resilient_edit(&content, old_text, new_text, file_path)?;
-
             atomic_write_file(&resolved, updated_content.as_bytes())?;
 
             let display_path = to_workspace_folder_path(&resolved, allowed_roots);
@@ -873,9 +864,10 @@ pub async fn execute_tool_call(
                 "status": "ok",
                 "path": display_path,
                 "file_path": file_path,
+                "edits_applied": edit_pairs.len(),
                 "bytes_written": updated_content.len(),
-                "old_text_len": old_text.len(),
-                "new_text_len": new_text.len(),
+                "old_text_len": total_old_len,
+                "new_text_len": total_new_len,
             });
 
             Ok(result_json.to_string())
@@ -1060,6 +1052,81 @@ pub async fn execute_tool_call(
             let res_json = serde_json::Value::Object(res_map);
 
             Ok(res_json.to_string())
+        }
+
+        "mcp_manage" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .context("Parameter 'action' is required for mcp_manage")?
+                .trim()
+                .to_lowercase();
+
+            match action.as_str() {
+                "list" | "inspect" => {
+                    Box::pin(execute_tool_call(
+                        "mcp_list_available",
+                        args,
+                        allowed_roots,
+                        session_id,
+                    ))
+                    .await
+                }
+                "register" | "update" => {
+                    Box::pin(execute_tool_call(
+                        "mcp_register_server",
+                        args,
+                        allowed_roots,
+                        session_id,
+                    ))
+                    .await
+                }
+                "activate" | "enable" => {
+                    let mut mapped = args.as_object().cloned().unwrap_or_default();
+                    mapped.insert("is_active".to_string(), json!(true));
+                    if !mapped.contains_key("server_id")
+                        && let Some(ext) = mapped.get("extension_name").cloned()
+                    {
+                        mapped.insert("server_id".to_string(), ext);
+                    }
+                    Box::pin(execute_tool_call(
+                        "mcp_configure_session",
+                        &serde_json::Value::Object(mapped),
+                        allowed_roots,
+                        session_id,
+                    ))
+                    .await
+                }
+                "deactivate" | "disable" => {
+                    let mut mapped = args.as_object().cloned().unwrap_or_default();
+                    mapped.insert("is_active".to_string(), json!(false));
+                    if !mapped.contains_key("server_id")
+                        && let Some(ext) = mapped.get("extension_name").cloned()
+                    {
+                        mapped.insert("server_id".to_string(), ext);
+                    }
+                    Box::pin(execute_tool_call(
+                        "mcp_configure_session",
+                        &serde_json::Value::Object(mapped),
+                        allowed_roots,
+                        session_id,
+                    ))
+                    .await
+                }
+                "remove" | "delete" => {
+                    Box::pin(execute_tool_call(
+                        "mcp_remove_server",
+                        args,
+                        allowed_roots,
+                        session_id,
+                    ))
+                    .await
+                }
+                other => bail!(
+                    "Unknown mcp_manage action '{}'. Expected one of: list, activate, deactivate, register, remove.",
+                    other
+                ),
+            }
         }
 
         "activate_extension" => {

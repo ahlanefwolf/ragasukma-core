@@ -242,9 +242,9 @@ pub async fn get_usage_summary_from_pool(
             let total_output_tokens = total_output_tokens.max(0) as usize;
             let total_tokens = total_tokens.max(0) as usize;
 
-            let cache_hit_rate_pct = if total_input_tokens > 0 {
-                ((total_cached_tokens as f64 / (total_input_tokens + total_cached_tokens) as f64)
-                    * 100.0) as f32
+            let total_prompt_tokens = total_input_tokens + total_cached_tokens;
+            let cache_hit_rate_pct = if total_prompt_tokens > 0 {
+                ((total_cached_tokens as f64 / total_prompt_tokens as f64) * 100.0) as f32
             } else {
                 0.0
             };

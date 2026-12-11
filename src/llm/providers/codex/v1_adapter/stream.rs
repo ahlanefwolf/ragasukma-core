@@ -1,4 +1,4 @@
-use crate::llm::v1_engine::V1StreamEvent;
+use crate::llm::v1_engine::{V1StreamEvent, V1Usage};
 #[derive(Default)]
 pub struct CodexSseParserState {
     pub current_call_id: Option<String>,
@@ -6,11 +6,50 @@ pub struct CodexSseParserState {
     pub current_tool_index: usize,
     pub call_id_to_index: std::collections::HashMap<String, usize>,
     pub resp_tool_args_emitted: std::collections::HashSet<usize>,
+    pub usage: V1Usage,
 }
 
 impl CodexSseParserState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn usage(&self) -> Option<V1Usage> {
+        if self.usage.has_any() {
+            Some(self.usage.clone())
+        } else {
+            None
+        }
+    }
+
+    fn absorb_codex_usage(&mut self, parsed: &serde_json::Value) {
+        let Some(usage_obj) = parsed
+            .pointer("/response/usage")
+            .or_else(|| parsed.get("usage"))
+        else {
+            return;
+        };
+        let input_tokens = usage_obj
+            .get("input_tokens")
+            .or_else(|| usage_obj.get("prompt_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let output_tokens = usage_obj
+            .get("output_tokens")
+            .or_else(|| usage_obj.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let cache_read_tokens = usage_obj
+            .pointer("/input_tokens_details/cached_tokens")
+            .or_else(|| usage_obj.pointer("/prompt_tokens_details/cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        self.usage.merge(&V1Usage {
+            input_tokens,
+            cache_read_tokens: cache_read_tokens.min(input_tokens),
+            cache_creation_tokens: 0,
+            output_tokens,
+        });
     }
 
     pub fn parse_line(&mut self, line: &str) -> Vec<V1StreamEvent> {
@@ -170,12 +209,14 @@ impl CodexSseParserState {
         //    response.completed → "stop"; response.incomplete → map incomplete_details.reason:
         //    max_output_tokens → "length", content_filter → "content_filter", else "incomplete")
         if event_type == "response.completed" || event_type == "response.done" {
+            self.absorb_codex_usage(&parsed);
             events.push(V1StreamEvent::Finish {
                 finish_reason: "stop".to_string(),
             });
             return events;
         }
         if event_type == "response.incomplete" {
+            self.absorb_codex_usage(&parsed);
             let reason = parsed
                 .pointer("/response/incomplete_details/reason")
                 .and_then(|v| v.as_str())

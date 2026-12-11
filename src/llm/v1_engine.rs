@@ -89,11 +89,54 @@ pub enum V1StreamEvent {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct V1Usage {
+    /// Total input/prompt tokens (including cached tokens when known).
+    #[serde(default)]
+    pub input_tokens: usize,
+    /// Input tokens served directly from provider prompt cache.
+    #[serde(default)]
+    pub cache_read_tokens: usize,
+    /// Input tokens written into provider prompt cache (e.g. Anthropic cache creation).
+    #[serde(default)]
+    pub cache_creation_tokens: usize,
+    /// Total output/completion tokens (including thinking/reasoning tokens).
+    #[serde(default)]
+    pub output_tokens: usize,
+}
+
+impl V1Usage {
+    /// True when at least one usage counter was reported by the upstream provider.
+    pub fn has_any(&self) -> bool {
+        self.input_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_creation_tokens > 0
+            || self.output_tokens > 0
+    }
+
+    /// Input tokens not served from cache (the uncached portion billed at full/write rate).
+    pub fn uncached_input_tokens(&self) -> usize {
+        self.input_tokens.saturating_sub(self.cache_read_tokens)
+    }
+
+    /// Merges a later streaming usage snapshot into this accumulator.
+    /// Providers emit either cumulative snapshots (Gemini/OpenAI) or split start/delta
+    /// events (Anthropic), so keeping the maximum non-zero value for each counter handles both.
+    pub fn merge(&mut self, other: &V1Usage) {
+        self.input_tokens = self.input_tokens.max(other.input_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.max(other.cache_read_tokens);
+        self.cache_creation_tokens = self.cache_creation_tokens.max(other.cache_creation_tokens);
+        self.output_tokens = self.output_tokens.max(other.output_tokens);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct V1Response {
     pub content: String,
     pub tool_calls: Option<Vec<V1ToolCall>>,
     pub finish_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<V1Usage>,
 }
 
 /// Helper function to extract text content from OpenAI message content

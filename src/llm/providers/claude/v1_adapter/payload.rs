@@ -91,17 +91,15 @@ pub fn resolve_claude_thinking_budget(model: &str) -> u32 {
 pub fn build_claude_payload_from_v1(req: &V1ChatRequest) -> serde_json::Value {
     let clean_model = req.model.trim().trim_start_matches("cc/");
     let mut claude_messages: Vec<serde_json::Value> = Vec::new();
-    let mut system_prompt = CLAUDE_DEFAULT_SYSTEM_PROMPT.to_string();
-    let mut has_system = false;
+    let mut system_blocks: Vec<String> = Vec::new();
 
     // We merge consecutive messages with the same role as required by Anthropic
     for msg in &req.messages {
         let content_str = extract_text_content(&msg.content);
 
         if msg.role == "system" || msg.role == "developer" {
-            if !content_str.is_empty() && !has_system {
-                system_prompt = content_str.clone();
-                has_system = true;
+            if !content_str.trim().is_empty() {
+                system_blocks.push(content_str);
             }
             continue;
         }
@@ -243,11 +241,41 @@ pub fn build_claude_payload_from_v1(req: &V1ChatRequest) -> serde_json::Value {
         "max_tokens": req.max_tokens.unwrap_or(8192)
     });
 
-    if !system_prompt.trim().is_empty() {
+    // Emit system blocks with independent cache breakpoints:
+    // - Block 0 (static instructions) always gets a breakpoint so it stays cached across turns/goals.
+    // - Any subsequent blocks (dynamic goal/evidence context) are merged into Block 1 with its own
+    //   breakpoint so multi-iteration turns stay cached without exceeding Anthropic's 4-block limit
+    //   (tools + static_system + dynamic_system + penultimate_message = 4 max).
+    if system_blocks.is_empty() {
+        if !CLAUDE_DEFAULT_SYSTEM_PROMPT.trim().is_empty() {
+            payload["system"] = json!([
+                {
+                    "type": "text",
+                    "text": CLAUDE_DEFAULT_SYSTEM_PROMPT,
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ]);
+        }
+    } else if system_blocks.len() == 1 {
         payload["system"] = json!([
             {
                 "type": "text",
-                "text": system_prompt,
+                "text": system_blocks[0],
+                "cache_control": { "type": "ephemeral" }
+            }
+        ]);
+    } else {
+        let static_text = &system_blocks[0];
+        let dynamic_text = system_blocks[1..].join("\n\n");
+        payload["system"] = json!([
+            {
+                "type": "text",
+                "text": static_text,
+                "cache_control": { "type": "ephemeral" }
+            },
+            {
+                "type": "text",
+                "text": dynamic_text,
                 "cache_control": { "type": "ephemeral" }
             }
         ]);

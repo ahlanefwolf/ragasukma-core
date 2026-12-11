@@ -70,7 +70,7 @@ fn build_static_prompt(
             - If the user requests a bug fix, feature, refactoring, or code change: Take direct action. Locate the target files, inspect them, apply edits, and verify your work.\n\
          2. CLEAN & ACCURATE FILE MODIFICATIONS:\n\
             - Apply complete and cohesive updates. Avoid incomplete placeholders, fake mocks, or non-functional stubs.\n\
-            - For surgical or targeted modifications of existing files, use `workspace_edit_file`. Provide matching `old_text` with 1-2 lines of context and `new_text`.\n\
+            - For surgical or targeted modifications of existing files, use `workspace_edit_file` (use `old_text` + `new_text` for one hunk, or `edits: [{{old_text, new_text}}, ...]` to apply multiple hunks in one atomic pass).\n\
             - For creating new files or full rewrites of small-to-medium files, use `workspace_write_file`.\n\
             - Inline scripts (using Node.js `node -e '...'` or Python `python3 -c '...'` / `python -c '...'`) via `workspace_run_command` can also be used if dynamic transformations, API checks, or complex migrations are needed.\n\
          3. EFFICIENCY & PRAGMATISM (On-Demand & Targeted Slices):\n\
@@ -203,12 +203,16 @@ fn build_static_prompt(
         prompt.push('\n');
     }
 
-    prompt.push_str("### 🔌 On-Demand MCP Server Management (Full DB & Runtime Sync):\n");
-    prompt.push_str("MCP servers are managed ON-DEMAND. Do NOT query or list MCP servers unless the user's request or task involves MCP servers or external extensions.\n");
-    prompt.push_str("- **List / Inspect**: Call `mcp_list_available` on-demand to inspect `mcp_servers` and `session_mcp_servers` (including full `config`, `type`, live session `status`, `env`, and OS `PID`).\n");
-    prompt.push_str("- **Register / Update**: Call `mcp_register_server` to create or update a server in `mcp_servers` (automatically restarts any old runtime process).\n");
-    prompt.push_str("- **Activate / Deactivate**: Call `mcp_configure_session(server_id: \"...\", is_active: true/false)` (or `activate_extension`) to sync `session_mcp_servers` AND immediately spawn (`is_active: true`) or kill (`is_active: false`) the runtime OS process and its child tree.\n");
-    prompt.push_str("- **Delete / Remove**: Call `mcp_remove_server(server_id: \"...\", scope: \"global\" | \"session\")` to kill active OS processes and delete the server from `mcp_servers` or `session_mcp_servers`.\n\n");
+    prompt.push_str("### 🔌 On-Demand MCP Server Management:\n");
+    prompt.push_str("Manage MCP servers ONLY when the user's task involves MCP servers or external extensions, via `mcp_manage(action: \"list\" | \"activate\" | \"deactivate\" | \"register\" | \"remove\", ...)`.\n\n");
+
+    prompt.push_str("### ⚙️ Deterministic Execution Phases:\n");
+    prompt.push_str("1. DISCOVERY: Locate and inspect necessary target files or context. For questions or analysis, formulate your answer directly.\n");
+    prompt.push_str("2. ACTION: If changes are requested, apply modifications using `workspace_edit_file` (for targeted edits) or `workspace_write_file` (for full files).\n");
+    prompt.push_str(&format!(
+        "3. VERIFICATION: If changes were made and project test/build commands exist (`{}`), run verification. Conclude with a clear, concise summary of the results.\n\n",
+        verifier_hint
+    ));
 
     prompt
 }
@@ -305,27 +309,43 @@ fn cached_static_prompt(ctx: &AgentPromptContext<'_>) -> std::sync::Arc<str> {
     rendered
 }
 
-pub async fn build_system_prompt(ctx: AgentPromptContext<'_>) -> Result<String> {
+/// System prompt separated into a cache-stable static prefix and per-turn dynamic context.
+///
+/// Keeping the two blocks distinct allows provider adapters (notably Anthropic `cache_control`
+/// and prefix KV-caches on OpenAI/Gemini) to retain hits on the static instructions across
+/// turns and goals even when the active goal or evidence cache changes.
+#[derive(Debug, Clone)]
+pub struct SplitSystemPrompt {
+    pub static_block: String,
+    pub dynamic_block: String,
+}
+
+impl SplitSystemPrompt {
+    pub fn combined(&self) -> String {
+        if self.dynamic_block.trim().is_empty() {
+            self.static_block.clone()
+        } else {
+            format!("{}{}", self.static_block, self.dynamic_block)
+        }
+    }
+}
+
+pub async fn build_split_system_prompt(ctx: AgentPromptContext<'_>) -> Result<SplitSystemPrompt> {
     let capabilities = ctx.capabilities;
     let session_id = ctx.session_id;
     let goal_id = ctx.goal_id;
 
-    let verifier_hint =
-        crate::agent::languages::detect_primary_verification_command(ctx.allowed_folders)
-            .unwrap_or_else(|| {
-                "run project verification or test commands if available".to_string()
-            });
-
-    // Static block: cached, so a long session does not re-render it every turn. The cached text is
-    // copied into an owned `String` because the dynamic sections below are appended to it.
-    let mut system_prompt = cached_static_prompt(&ctx).to_string();
+    // Static block: cached, so a long session does not re-render it every turn and providers
+    // can place an independent prompt-cache breakpoint right after it.
+    let static_block = cached_static_prompt(&ctx).to_string();
+    let mut dynamic_block = String::new();
 
     // 1. Inherit prior steps only within this same task/session (Zero cross-task pollution)
     if let Ok(prev_summary) =
         crate::agent::context_builder::build_previous_goals_summary(session_id, Some(goal_id)).await
         && !prev_summary.is_empty()
     {
-        system_prompt.push_str(&prev_summary);
+        dynamic_block.push_str(&prev_summary);
     }
 
     // 2. Goal objective, success criteria, constraints and active evidence.
@@ -339,7 +359,7 @@ pub async fn build_system_prompt(ctx: AgentPromptContext<'_>) -> Result<String> 
         )
         .await
         {
-            system_prompt.push_str(&goal_block);
+            dynamic_block.push_str(&goal_block);
         }
     } else {
         // Fallback: no goal row could be loaded, still surface whatever evidence
@@ -348,7 +368,7 @@ pub async fn build_system_prompt(ctx: AgentPromptContext<'_>) -> Result<String> 
             .await
             .unwrap_or_default();
         if !relevant_evs.is_empty() {
-            system_prompt
+            dynamic_block
                 .push_str("### 🎯 Relevant Code Locations & Evidence Cache (Verified Fresh):\n");
             for ev in relevant_evs.iter().take(15) {
                 let lines_info = match (ev.start_line, ev.end_line) {
@@ -361,24 +381,23 @@ pub async fn build_system_prompt(ctx: AgentPromptContext<'_>) -> Result<String> 
                     .as_deref()
                     .map(|s| format!(" [`{}`]", s))
                     .unwrap_or_default();
-                system_prompt.push_str(&format!(
+                dynamic_block.push_str(&format!(
                     "- `{}`{}{}: {}\n",
                     ev.file_path, lines_info, sym_info, ev.summary
                 ));
             }
-            system_prompt.push('\n');
+            dynamic_block.push('\n');
         }
     }
 
-    system_prompt.push_str("\n### ⚙️ Deterministic Execution Phases:\n");
-    system_prompt.push_str("1. DISCOVERY: Locate and inspect necessary target files or context. For questions or analysis, formulate your answer directly.\n");
-    system_prompt.push_str("2. ACTION: If changes are requested, apply modifications using `workspace_edit_file` (for targeted edits) or `workspace_write_file` (for full files).\n");
-    system_prompt.push_str(&format!(
-        "3. VERIFICATION: If changes were made and project test/build commands exist (`{}`), run verification. Conclude with a clear, concise summary of the results.\n\n",
-        verifier_hint
-    ));
+    Ok(SplitSystemPrompt {
+        static_block,
+        dynamic_block,
+    })
+}
 
-    Ok(system_prompt)
+pub async fn build_system_prompt(ctx: AgentPromptContext<'_>) -> Result<String> {
+    Ok(build_split_system_prompt(ctx).await?.combined())
 }
 
 #[cfg(test)]
@@ -461,8 +480,8 @@ mod tests {
             super::build_static_prompt(&project, &folders, &[], &[], &[], &[], caps(true, false));
         assert_eq!(first, second, "static rendering must be deterministic");
         assert!(
-            first.contains("mcp_list_available"),
-            "static prompt must instruct on-demand MCP catalog lookup"
+            first.contains("mcp_manage"),
+            "static prompt must instruct on-demand MCP management"
         );
         assert!(
             !first.contains("Available MCP Extensions (Dormant)"),

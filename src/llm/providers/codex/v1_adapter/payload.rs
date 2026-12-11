@@ -69,16 +69,14 @@ pub(super) fn clamp_call_id(id: &str) -> String {
 pub fn build_codex_payload_from_v1(req: &V1ChatRequest) -> serde_json::Value {
     let clean_model = req.model.trim().trim_start_matches("cx/");
     let mut input_items = Vec::new();
-    let mut system_instructions = CODEX_DEFAULT_INSTRUCTIONS.to_string();
-    let mut has_system = false;
+    let mut system_blocks: Vec<String> = Vec::new();
 
     for msg in &req.messages {
         let content_str = extract_text_content(&msg.content);
 
         if msg.role == "system" || msg.role == "developer" {
-            if !content_str.is_empty() && !has_system {
-                system_instructions = content_str.clone();
-                has_system = true;
+            if !content_str.trim().is_empty() {
+                system_blocks.push(content_str);
             }
             continue;
         }
@@ -163,6 +161,12 @@ pub fn build_codex_payload_from_v1(req: &V1ChatRequest) -> serde_json::Value {
             }));
         }
     }
+
+    let system_instructions = if system_blocks.is_empty() {
+        CODEX_DEFAULT_INSTRUCTIONS.to_string()
+    } else {
+        system_blocks.join("\n\n")
+    };
 
     let mut payload = json!({
         "model": clean_model,

@@ -120,3 +120,60 @@ fn codex_sse_parser_handles_text_reasoning_tool_and_completed() {
         if finish_reason == "stop"
     ));
 }
+
+#[test]
+fn codex_sse_parser_captures_usage_and_cached_tokens() {
+    let mut state = CodexSseParserState::new();
+    state.parse_line(
+        r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12000,"output_tokens":450,"input_tokens_details":{"cached_tokens":9600}}}}"#,
+    );
+    let usage = state.usage().expect("codex usage must be captured");
+    assert_eq!(usage.input_tokens, 12_000);
+    assert_eq!(usage.cache_read_tokens, 9_600);
+    assert_eq!(usage.uncached_input_tokens(), 2_400);
+    assert_eq!(usage.output_tokens, 450);
+}
+
+#[test]
+fn build_codex_payload_joins_static_and_dynamic_system_blocks_in_order() {
+    let req = V1ChatRequest {
+        model: "cx/gpt-5.3-codex".to_string(),
+        messages: vec![
+            V1Message {
+                role: "system".to_string(),
+                content: Some(serde_json::Value::String("STATIC INSTRUCTIONS".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+            V1Message {
+                role: "system".to_string(),
+                content: Some(serde_json::Value::String("DYNAMIC EVIDENCE".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+            V1Message {
+                role: "user".to_string(),
+                content: Some(serde_json::Value::String("Inspect repo".to_string())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                thought_signature: None,
+            },
+        ],
+        temperature: Some(0.1),
+        max_tokens: Some(1024),
+        stream: Some(true),
+        tools: None,
+        tool_choice: None,
+    };
+
+    let payload = build_codex_payload_from_v1(&req);
+    assert_eq!(
+        payload["instructions"],
+        "STATIC INSTRUCTIONS\n\nDYNAMIC EVIDENCE"
+    );
+}

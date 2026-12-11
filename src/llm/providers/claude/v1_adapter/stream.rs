@@ -1,15 +1,55 @@
-use crate::llm::v1_engine::V1StreamEvent;
+use crate::llm::v1_engine::{V1StreamEvent, V1Usage};
 #[derive(Default)]
 pub struct ClaudeSseParserState {
     pub current_call_id: Option<String>,
     pub current_call_name: Option<String>,
     pub current_tool_index: usize,
     pub block_index_to_tool_index: std::collections::HashMap<usize, usize>,
+    pub usage: V1Usage,
 }
 
 impl ClaudeSseParserState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn usage(&self) -> Option<V1Usage> {
+        if self.usage.has_any() {
+            Some(self.usage.clone())
+        } else {
+            None
+        }
+    }
+
+    fn absorb_anthropic_usage(&mut self, usage_obj: &serde_json::Value) {
+        let non_cached_in = usage_obj
+            .get("input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let cache_read = usage_obj
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let cache_create = usage_obj
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let out = usage_obj
+            .get("output_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+
+        // Anthropic reports `input_tokens`, `cache_creation_input_tokens`, and
+        // `cache_read_input_tokens` as disjoint buckets. Sum them for canonical total input.
+        let total_in = non_cached_in
+            .saturating_add(cache_create)
+            .saturating_add(cache_read);
+        self.usage.merge(&V1Usage {
+            input_tokens: total_in,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_create,
+            output_tokens: out,
+        });
     }
 
     pub fn parse_line(&mut self, line: &str) -> Vec<V1StreamEvent> {
@@ -30,6 +70,11 @@ impl ClaudeSseParserState {
         let mut events = Vec::new();
 
         match event_type {
+            "message_start" => {
+                if let Some(usage_obj) = parsed.pointer("/message/usage") {
+                    self.absorb_anthropic_usage(usage_obj);
+                }
+            }
             "content_block_start" => {
                 let block_idx = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(block) = parsed.get("content_block") {
@@ -93,6 +138,9 @@ impl ClaudeSseParserState {
                 }
             }
             "message_delta" => {
+                if let Some(usage_obj) = parsed.get("usage") {
+                    self.absorb_anthropic_usage(usage_obj);
+                }
                 if let Some(stop_reason) = parsed
                     .pointer("/delta/stop_reason")
                     .and_then(|v| v.as_str())
